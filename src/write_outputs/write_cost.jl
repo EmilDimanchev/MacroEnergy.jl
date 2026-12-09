@@ -187,19 +187,25 @@ function compute_investment_costs!(g::Union{Node,Transformation}, model::Model, 
 end
 
 """
-    compute_investment_cost(o::T) where T <: Union{AbstractEdge, AbstractStorage}
+    compute_investment_cost(o::T, settings) where T <: Union{AbstractEdge, AbstractStorage}
 
 Returns `(pv, cf)::NTuple{2,Float64}`: investment cost discounted to period start (PV) and 
 undiscounted total cash flow (CF) for an edge or storage (computed as `cost * new_capacity`).
+For learning technologies the PV uses the endogenous (learned) investment cost, as in the objective.
 """
-function compute_investment_cost(o::T)::NTuple{2,Float64} where T <: Union{AbstractEdge, AbstractStorage}
+function compute_investment_cost(o::T, settings::NamedTuple)::NTuple{2,Float64} where T <: Union{AbstractEdge, AbstractStorage}
     (has_capacity(o) && can_expand(o)) || return (0.0, 0.0)
-    pv = pv_period_investment_cost(o)
-    isnothing(pv) && error("pv_period_investment_cost is not set for $(id(o)); call discount_fixed_costs! before writing costs")
+    cap = value(new_capacity(o))
+    if settings[:TechnologyLearning] && learning_type(o) in settings[:LearningTechnologies]
+        pv_times_new_cap = value(endog_annualized_investment_cost_times_newcapacity(o)) * annuities_mult(o)
+    else
+        pv = pv_period_investment_cost(o)
+        isnothing(pv) && error("pv_period_investment_cost is not set for $(id(o)); call discount_fixed_costs! before writing costs")
+        pv_times_new_cap = pv * cap
+    end
     cf = cf_period_investment_cost(o)
     isnothing(cf) && error("cf_period_investment_cost is not set for $(id(o)); call undo_discount_fixed_costs! before writing costs")
-    cap = value(new_capacity(o))
-    return (pv * cap, cf * cap)
+    return (pv_times_new_cap, cf * cap)
 end
 
 """
@@ -600,7 +606,7 @@ function get_detailed_costs(system::System, settings::NamedTuple; scaling::Float
 
     # Collect edge costs (Investment/FixedOM are both discounted and undiscounted at period start; VariableOM/Fuel/Startup will be discounted later)
     for e in edges
-        inv_pv, inv_cf = compute_investment_cost(e)
+        inv_pv, inv_cf = compute_investment_cost(e, settings)
         fom_pv, fom_cf = compute_fixed_om_cost(e)
         vom = compute_variable_om_cost(e)
         fuel = compute_fuel_cost(e)
@@ -634,7 +640,7 @@ function get_detailed_costs(system::System, settings::NamedTuple; scaling::Float
 
     # Collect storage costs (Investment/FixedOM are both discounted and undiscounted at period start)
     for g in storages
-        inv_pv, inv_cf = compute_investment_cost(g)
+        inv_pv, inv_cf = compute_investment_cost(g, settings)
         fom_pv, fom_cf = compute_fixed_om_cost(g)
 
         (inv_pv == 0 && inv_cf == 0 && fom_pv == 0 && fom_cf == 0) && continue
@@ -793,7 +799,7 @@ function get_fixed_costs_benders(system::System, settings::NamedTuple; scaling::
 
     # Collect fixed costs from edges (Investment/FixedOM are both discounted and undiscounted at period start)
     for e in edges
-        inv_pv, inv_cf = compute_investment_cost(e)
+        inv_pv, inv_cf = compute_investment_cost(e, settings)
         fom_pv, fom_cf = compute_fixed_om_cost(e)
 
         (inv_pv == 0 && inv_cf == 0 && fom_pv == 0 && fom_cf == 0) && continue
@@ -813,7 +819,7 @@ function get_fixed_costs_benders(system::System, settings::NamedTuple; scaling::
 
     # Collect fixed costs from storages (Investment/FixedOM are both discounted and undiscounted at period start)
     for g in storages
-        inv_pv, inv_cf = compute_investment_cost(g)
+        inv_pv, inv_cf = compute_investment_cost(g, settings)
         fom_pv, fom_cf = compute_fixed_om_cost(g)
 
         (inv_pv == 0 && inv_cf == 0 && fom_pv == 0 && fom_cf == 0) && continue

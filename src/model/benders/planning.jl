@@ -167,6 +167,8 @@ function update_with_planning_solution!(e::AbstractEdge, planning_variable_value
         e.new_capacity = value(x->planning_variable_values[name(x)], e.new_capacity)
         e.retired_capacity = value(x->planning_variable_values[name(x)], e.retired_capacity)
         e.retrofitted_capacity = value(x->planning_variable_values[name(x)], e.retrofitted_capacity)
+        e.endog_annualized_investment_cost_times_newcapacity = value(x->planning_variable_values[name(x)], e.endog_annualized_investment_cost_times_newcapacity)
+        e.endog_capex_cost = value(x->planning_variable_values[name(x)], e.endog_capex_cost)
         curr_period = period_index(e)
         e.new_capacity_track[curr_period] = e.new_capacity
         e.retired_capacity_track[curr_period] = e.retired_capacity

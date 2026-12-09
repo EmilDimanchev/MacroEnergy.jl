@@ -9,7 +9,8 @@ function default_case_settings()
         :WriteFullTimeseries => false,
         :SolutionAlgorithm => "Monolithic",
         :ExpansionHorizon => "PerfectForesight",
-        :TechnologyLearning => false
+        :TechnologyLearning => false,
+        :LearningTechnologies => []
     )
 end
 
@@ -197,6 +198,16 @@ function configure_benders!(case_settings::AbstractDict{Symbol,Any})
     @info("Configuring benders")
     settings = default_benders_settings()
     settings = merge(settings, benders_settings)
+
+    # The integer routine in the master problem is required for technology learning, so
+    # learning turns IntegerInvestment on automatically and it does not have to be edited
+    # between learning and non-learning runs. An explicit IntegerInvestment = true is still
+    # honored on its own, so the flag stays usable without learning.
+    if get(case_settings, :TechnologyLearning, false) && !settings[:IntegerInvestment]
+        @info("TechnologyLearning is enabled — forcing IntegerInvestment = true")
+        settings[:IntegerInvestment] = true
+    end
+
     validate_benders_settings(settings)
     case_settings[:BendersSettings] = settings
     return nothing

@@ -48,7 +48,7 @@
                 "edges": {
                     "edge": {
                         "can_retire": true,
-                        "max_capacity": -1,
+                        "max_capacity": 56000,
                         "can_expand": true,
                         "constraints": {
                             "CapacityConstraint": true
@@ -109,7 +109,7 @@
                 "edges": {
                     "edge": {
                         "can_retire": true,
-                        "max_capacity": -1,
+                        "max_capacity": 56000,
                         "can_expand": true,
                         "constraints": {
                             "CapacityConstraint": true

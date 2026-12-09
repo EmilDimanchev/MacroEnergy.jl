@@ -572,9 +572,22 @@ function undo_discount_fixed_costs!(y::Union{AbstractEdge,AbstractStorage},setti
     # y.annualized_investment_cost = payment_years_remaining * annualized_investment_cost(y) * capital_recovery_factor(discount_rate, payment_years_remaining)
 
     # y.cf_period_investment_cost = payment_years_remaining * annualized_investment_cost(y)
-    y.cf_period_investment_cost = payment_years_remaining * pv_period_investment_cost(y) * capital_recovery_factor(discount_rate, payment_years_remaining)
+    pv = iszero(y.endog_capex_cost) ? pv_period_investment_cost(y) : learning_pv_period_investment_cost(y)
+    y.cf_period_investment_cost = payment_years_remaining * pv * capital_recovery_factor(discount_rate, payment_years_remaining)
     y.cf_period_fixed_om_cost = period_lengths[period_idx] * fixed_om_cost(y)
     y.cf_period_variable_om_cost = period_lengths[period_idx] * variable_om_cost(y)
+end
+
+"""
+    learning_pv_period_investment_cost(y)
+
+PV of the investment cost of one unit of new capacity for a learning asset, whose upfront
+capex (`endog_capex_cost`) comes from the learning curve. Mirrors `pv_period_investment_cost`
+of non-learning assets: the annualized cost times the annuity factor.
+"""
+function learning_pv_period_investment_cost(y::Union{AbstractEdge,AbstractStorage})
+    annualized_cost = value(y.endog_capex_cost) * capital_recovery_factor(wacc(y), capital_recovery_period(y))
+    return annualized_cost * y.annuities_mult
 end
 
 function undo_discount_fixed_costs!(g::Transformation,settings::NamedTuple)

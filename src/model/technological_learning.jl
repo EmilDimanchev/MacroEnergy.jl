@@ -1,110 +1,143 @@
 """
-Implements endogenous technological learning constraints. The main output is the endogenous investment cost, called "endog_annualized_investment_cost_times_newcapacity", which is used in edge.jl for any learning technologies
+Adds learning to model for one period, for each technology in `settings[:LearningTechnologies]`:
 
-Inputs:
-Takes a system input because we need to combine new_capacity across edges of the same "learning_type" attribute to determine the amount of learning for a given technology. e.g., solar costs depend on total capacity expansion across all solar edges.
+- cumulative experience = `init_cumul_capacity` + all new capacity built so far
+  across every edge of that technology.
+- binary variables select the segment of the piece-wise linear learning curve
+  that the cumulative experience falls in.
+
+The piece-wise learning curves (`pwl_x_points`, `pwl_capex_slopes`) are inputs
+computed beforehand by `prepare_learning_curves!`.
 """
 function add_learning!(system::System, model::Model, period_idx::Int, settings::NamedTuple)
 
     learning_techs = settings[:LearningTechnologies]
-    n_learning_techs = length(learning_techs)
 
-    n_segments = 5
-    # Segment of piece-wise linear curve chosen for each learning technology
-    endogenous_capex_segment_chosen = @variable(model, [y in 1:n_learning_techs, k in 1:n_segments+1], binary=true, base_name = "vBINSEG_LEARNINGTYPE_$(period_idx)_$(y)_seg_$k")
-    @constraint(model, [y in 1:n_learning_techs], sum(endogenous_capex_segment_chosen[y,k] for k in 1:n_segments+1) == 1)
-
-    for learning_tech in learning_techs
+    for (tech_idx, learning_tech) in enumerate(learning_techs)
 
         learning_tech_edges = get_edges_of_type(system, learning_tech)
-        
+        isempty(learning_tech_edges) && continue
+
+        n_segments = learning_n_segments(learning_tech_edges, learning_tech)
+
+        # Segment of piece-wise linear curve chosen for this learning technology
+        endogenous_capex_segment_chosen = @variable(model, [k in 1:n_segments+1], binary=true, base_name = "vBINSEG_LEARNINGTYPE_$(period_idx)_$(tech_idx)_seg")
+        @constraint(model, sum(endogenous_capex_segment_chosen[k] for k in 1:n_segments+1) == 1)
+
+        # All edges of the same learning technology have the same breakpoints and initial capacity
+        ref_edge = first(learning_tech_edges)
+        x_points = pwl_x_points(ref_edge)
+        curr_period = period_index(ref_edge)
+
+        cumulative_experience_tech = @variable(model, [k in 1:n_segments+1], lower_bound = 0.0, base_name = "vCUMULCAP_$(learning_tech)_stage$(curr_period)")
+
+        # Cumulative experience combines initial capacity and all new capacity built
+        # so far across every edge of the technology
+        @constraint(model, sum(cumulative_experience_tech[k] for k in 1:n_segments+1) == sum(new_capacity_track(f, i) for i=1:curr_period, f in learning_tech_edges) + init_cumul_capacity(ref_edge))
+
+        # Determine chosen segment
+        # Make segment-selection inequality strict (scales with the x points)
+        ϵ = 1e-3 * (x_points[2] - x_points[1])
+        # Set segment
+        @constraint(model, [k in 2:n_segments+1], cumulative_experience_tech[k] >= (x_points[k-1] + ϵ) * endogenous_capex_segment_chosen[k])
+        @constraint(model, [k in 1:n_segments+1], cumulative_experience_tech[k] <= x_points[k] * endogenous_capex_segment_chosen[k])
+
         for e in learning_tech_edges
 
-            if max_cumul_capacity(e) == Inf || max_cumul_capacity(e) == -1
-                error(string(e.id, " is a learning technology but max cumulative capacity is not specified"))
-            end
+            # Shared technology-level variables, kept on the edge for access/reporting
+            e.cumulative_experience = cumulative_experience_tech
 
-            # Find position in learning techs list
-            learning_type_index = findfirst(x -> x == learning_type(e), learning_techs)
-            
-            # Define (x,y) coordinates for piece-wise linear curve (cumulative cost as a function of cumulative capacity added)
-            # TODO: Points do not have to be defined inside this loop
-            x_points, y_points = compute_pwl_coordinates(n_segments, init_cumul_capacity(e), max_cumul_capacity(e), investment_cost(e), learning_parameter(e))
-
-            # Compute slopes of piece-wise linear curve
-            # First segment represents no new capacity and no learning
-            push!(e.pwl_capex_slopes, investment_cost(e))
-            # Remaining segments:
-            for k in 2:n_segments+1
-                push!(e.pwl_capex_slopes, (y_points[k] - y_points[k-1])/(x_points[k]-x_points[k-1]))
-            end
-            
-            e.cumulative_experience = @variable(model, [k in 1:n_segments+1], lower_bound = 0.0, base_name = "vCUMULCAP_$(id(e))_stage$(period_index(e))")
-            
-            # Learning is delayed by e.g. length of construction
-            curr_period = period_index(e)
+            # Learning is delayed by learning_delay periods (e.g. length of construction)
             cost_period = curr_period - learning_delay(e)
 
-            # Cumulative_experience combines existing capacity and all new capacity from modeled region
-            @constraint(model, sum(cumulative_experience(e)[k] for k in 1:n_segments+1) == sum(new_capacity_track(e,i) for i=1:curr_period, e in learning_tech_edges) + init_cumul_capacity(e))
-            
-            println(string(e.id," points"))
-            println(x_points)
-            println(y_points)
-            println("All slopes")
-            println(e.pwl_capex_slopes)
-
-            # Determine chosen segment
-            epsilon_learning = init_cumul_capacity(e)/1e6 # ensures the first inequality is strict
-            ϵ = ones(length(x_points))*epsilon_learning 
-            # Set segment
-            @constraint(model, [k in 2:n_segments+1], cumulative_experience(e)[k] >= (x_points[k-1] + ϵ[k-1]) * endogenous_capex_segment_chosen[learning_type_index, k])
-            @constraint(model, [k in 1:n_segments+1], cumulative_experience(e)[k] <= x_points[k] * endogenous_capex_segment_chosen[learning_type_index, k])
-
-            # Slope reached after building new capacity
-            e.endogenous_capex = @expression(model, sum(endogenous_capex_segment_chosen[learning_type_index, k] * pwl_capex_slopes(e)[k] for k in 1:n_segments+1))
+            # Slope reached after building new capacity (edge-specific: its own slopes)
+            e.endogenous_capex = @expression(model, sum(endogenous_capex_segment_chosen[k] * pwl_capex_slopes(e)[k] for k in 1:n_segments+1))
             e.endogenous_capex_track[period_index(e)] = endogenous_capex(e)
-            e.endogenous_capex_segment_chosen_track[period_index(e)] = endogenous_capex_segment_chosen[learning_type_index, :]
-            
+            e.endogenous_capex_segment_chosen_track[period_index(e)] = endogenous_capex_segment_chosen
+
             # Determine investment cost
             # Depends on learning lag
             if curr_period <= learning_delay(e)
                 # No learning yet, use initial investment cost
-                e.endog_annualized_investment_cost = annualized_investment_cost(e)
-
                 e.endog_annualized_investment_cost_times_newcapacity = annualized_investment_cost(e)*new_capacity(e)
 
-                 # For reporting purposes
+                # For reporting purposes
                 e.endogenous_capex_segment_chosen_from_relevant_period = endogenous_capex_segment_chosen_track(e, curr_period)
-                e.endog_annualized_cost = annualized_investment_cost(e)
+                e.endog_capex_cost = investment_cost(e)
 
             else
                 e.endogenous_capex_segment_chosen_from_relevant_period = endogenous_capex_segment_chosen_track(e, cost_period)
-                # Begin Linearize 
-                e.aux_new_capacity = @variable(model, [k in 1:n_segments+1], lower_bound = 0.0, base_name = "vAUXNEWCAP_$(id(e))_stage$(period_index(e))_seg_$k")
-
-                # Upper bound on new capacity in a given period
-
-                @constraint(model, [k in 1:n_segments+1], e.new_capacity - e.aux_new_capacity[k] >= 0)
-                # Big M constraints
-                big_M_capacity = max_new_capacity(e)
-                if big_M_capacity == Inf || big_M_capacity == -1
-                     error("$(e.id) is a learning technology but max_new_capacity is not specified (required for big-M linearization)")
-                 end
-                @constraint(model, [k in 1:n_segments+1], e.new_capacity - e.aux_new_capacity[k] <= big_M_capacity*(1-endogenous_capex_segment_chosen_from_relevant_period(e)[k]))
-                @constraint(model, [k in 1:n_segments+1], e.aux_new_capacity[k] <= big_M_capacity*e.endogenous_capex_segment_chosen_from_relevant_period[k])
+                seg_chosen = endogenous_capex_segment_chosen_from_relevant_period(e)
 
                 # Cost term for objective function
-                e.endog_annualized_investment_cost_times_newcapacity = @expression(model, sum(e.pwl_capex_slopes[k]*e.aux_new_capacity[k]*capital_recovery_factor(wacc(e), capital_recovery_period(e)) for k in 1:n_segments+1))
+                e.aux_new_capacity, e.endog_annualized_investment_cost_times_newcapacity = add_linearized_learning_cost!(
+                    model, e, new_capacity(e), seg_chosen, n_segments, max_capacity(e), "vAUXNEWCAP",
+                    capital_recovery_factor(wacc(e), capital_recovery_period(e)))
 
-                ### Enf of linearization
-                
                 # For reporting purposes
-                e.endog_annualized_cost = @expression(model, sum(e.pwl_capex_slopes[k]*e.endogenous_capex_segment_chosen_from_relevant_period[k]*capital_recovery_factor(wacc(e), capital_recovery_period(e)) for k in 1:n_segments+1))
-                
+                e.endog_capex_cost = @expression(model, sum(e.pwl_capex_slopes[k]*seg_chosen[k] for k in 1:n_segments+1))
             end
         end
-        
+    end
+    return nothing
+end
+
+"""
+Linearizes `capex(selected segment) * new_cap` with big-M constraints. Adds a new variable aux, such that `aux[k] = new_cap` for the selected segment k and 0 otherwise.
+"""
+function add_linearized_learning_cost!(model::Model, e::AbstractEdge, new_cap, seg_chosen,
+                                       n_segments::Int, big_M::Float64, prefix::String, crf::Float64)
+    aux = @variable(model, [k in 1:n_segments+1], lower_bound = 0.0, base_name = "$(prefix)_$(id(e))_stage$(period_index(e))_seg_$k")
+    # Upper bound on new capacity in a given period
+    @constraint(model, [k in 1:n_segments+1], new_cap - aux[k] >= 0)
+    # Big M constraints
+    @constraint(model, [k in 1:n_segments+1], new_cap - aux[k] <= big_M*(1-seg_chosen[k]))
+    @constraint(model, [k in 1:n_segments+1], aux[k] <= big_M*seg_chosen[k])
+    # Cost term
+    cost = @expression(model, sum(pwl_capex_slopes(e)[k]*aux[k]*crf for k in 1:n_segments+1))
+    return aux, cost
+end
+
+# Number of segments follows from the breakpoints computed by prepare_learning_curves!
+function learning_n_segments(edges::Vector{AbstractEdge}, learning_tech::String)
+    n = unique(length.(pwl_x_points.(edges)) .- 1)
+    length(n) == 1 || error("Learning technology '$learning_tech': all edges must have the same number of learning segments, found $(sort(n))")
+    n[1] >= 1 || error("Learning technology '$learning_tech': learning curve has no segments; was prepare_learning_curves! run?")
+    return n[1]
+end
+
+"""
+Computes the piece-wise linear learning curve of every learning-technology edge
+once. This is done before the model is built.
+"""
+function prepare_learning_curves!(systems::Vector{System}, settings::NamedTuple)
+    for system in systems, learning_tech in settings[:LearningTechnologies]
+        learning_tech_edges = get_edges_of_type(system, learning_tech)
+        isempty(learning_tech_edges) && continue
+
+        # Cumulative experience (and so the curve breakpoints) is modelled once per
+        # technology in add_learning!, so all its edges must share these inputs
+        for (name, f) in (("init_cumul_capacity", init_cumul_capacity), ("max_cumul_capacity", max_cumul_capacity))
+            vals = unique(f.(learning_tech_edges))
+            length(vals) == 1 || error("Learning technology '$learning_tech': all edges must have the same $name, found $(sort(vals))")
+        end
+
+        for e in learning_tech_edges
+            if max_cumul_capacity(e) == Inf || max_cumul_capacity(e) == -1
+                error(string(e.id, " is a learning technology but max cumulative capacity is not specified"))
+            end
+            # max_capacity is used as the big-M in the learning-cost linearisation
+            if max_capacity(e) == Inf || max_capacity(e) == -1
+                error(string(e.id, " is a learning technology and max capacity is required for the big-M linearisation, but is not specified"))
+            end
+
+            x_points, y_points = compute_pwl_coordinates(init_cumul_capacity(e), max_cumul_capacity(e), investment_cost(e), learning_parameter(e))
+
+            e.pwl_x_points = x_points
+            e.pwl_capex_slopes = [investment_cost(e); diff(y_points) ./ diff(x_points)]
+
+            @debug("Learning curve for $(id(e))", x_points, y_points, slopes = e.pwl_capex_slopes)
+        end
     end
     return nothing
 end
@@ -116,7 +149,7 @@ function get_edges_of_type(system::System, type::String)
 
     tech_edges = Vector{AbstractEdge}()
     edges = get_edges(system)
-    for e in edges 
+    for e in edges
         if learning_type(e) == type
             push!(tech_edges, e)
         end
@@ -124,30 +157,29 @@ function get_edges_of_type(system::System, type::String)
     return tech_edges
 end
 
-function compute_pwl_coordinates(n_segments::Int, init_cumul_capacity::Float64, max_cumul_capacity::Float64, investment_cost::Float64, learning_parameter::Float64)
+function compute_pwl_coordinates(init_cumul_capacity::Float64, max_cumul_capacity::Float64, investment_cost::Float64, learning_parameter::Float64)
 
     if init_cumul_capacity <= 0
         error("Initial cumulative capacity must be greater than 0 for constructing learning curve")
+    end
+    if max_cumul_capacity <= init_cumul_capacity
+        error("Max cumulative capacity must be greater than initial cumulative capacity for constructing learning curve")
     end
     if learning_parameter == 1
         error("Learning parameter cannot be 1 for constructing learning curve")
     end
 
-    x_points = zeros(n_segments+1)
-    y_points = zeros(n_segments+1)
-    
-    # Define end points
-    x_points[1] = init_cumul_capacity
-    x_points[end] = max_cumul_capacity
-    
     # X coordinates for piece-wise linear curve
-    # X points are spaced exponentially
-    for k in 2:n_segments
-        x_points[k] = max_cumul_capacity/(2^(n_segments - k +1))
-    end
+    # X points double from the initial capacity
+    # Each segment is a doubling of the previous until we reach the max
+    n_segments = ceil(Int, log2(max_cumul_capacity/init_cumul_capacity))
+    x_points = [init_cumul_capacity*2.0^(k-1) for k in 1:n_segments]
+    # The last point is capped at max_cumul_capacity
+    push!(x_points, max_cumul_capacity)
 
     # Compute Y coordinates
-    for k in 1:n_segments+1        
+    y_points = zeros(n_segments+1)
+    for k in 1:n_segments+1
         cost_point = investment_cost*(x_points[k]/init_cumul_capacity)^(-learning_parameter)
         # Estimate cost from fixed capacity points
         y_points[k] = (1/(1-learning_parameter))*(x_points[k]*cost_point-investment_cost*init_cumul_capacity)
