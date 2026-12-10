@@ -215,6 +215,9 @@ function _write_benders_period_outputs(
             @debug "No balance constraint duals found for period $period_idx"
         end
 
+        # With technology learning the planning problem is a MIP, so fix the binaries and
+        # re-solve it as an LP to recover the duals of planning-level constraints (e.g. CO2 cap)
+        ensure_duals_available!(bm.planning_problem)
         write_duals(results_dir, system, var_cost_discount)
     end
 
